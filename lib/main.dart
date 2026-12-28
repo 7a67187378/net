@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:network_info_plus/network_info_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
 
 void main() => runApp(const NetCheckerApp());
 
@@ -13,12 +15,12 @@ class NetCheckerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'فحص الإنترنت',
+      title: 'فحص الإنترنت الاحترافي',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         primarySwatch: Colors.teal,
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF121212),
+        scaffoldBackgroundColor: const Color(0xFF0E0E10),
       ),
       home: const HomePage(),
     );
@@ -35,12 +37,29 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   bool _isChecking = false;
   Timer? _timer;
+
   String _connectionStatus = 'لم يتم الفحص بعد';
   String _connectionType = '-';
   String _wifiName = '-';
+  String _ipAddress = '-';
+  String _isp = '-';
   String _ping = '-';
   String _downloadSpeed = '-';
   String _uploadSpeed = '-';
+  String _deviceInfo = '-';
+  String _battery = '-';
+
+  double _downloadValue = 0;
+  double _uploadValue = 0;
+  double _maxDownload = 0;
+  double _maxUpload = 0;
+  double _sumDownload = 0;
+  double _sumUpload = 0;
+  int _samples = 0;
+
+  final List<double> _downloadHistory = [];
+  final List<double> _uploadHistory = [];
+
   final Map<String, bool?> _siteResults = {
     'Google': null,
     'YouTube': null,
@@ -49,18 +68,43 @@ class _HomePageState extends State<HomePage> {
   };
 
   @override
+  void initState() {
+    super.initState();
+    _requestPermissions();
+    _loadDeviceInfo();
+  }
+
+  @override
   void dispose() {
     _timer?.cancel();
     super.dispose();
   }
 
+  Future<void> _requestPermissions() async {
+    await [Permission.location, Permission.locationWhenInUse].request();
+  }
+
+  Future<void> _loadDeviceInfo() async {
+    // بطارية (قراءة بسيطة من /sys)
+    try {
+      final f = File('/sys/class/power_supply/battery/capacity');
+      final v = await f.readAsString();
+      _battery = '${v.trim()}%';
+    } catch (_) {
+      _battery = 'غير متاح';
+    }
+    _deviceInfo = '${Platform.operatingSystem} ${Platform.operatingSystemVersion}';
+    if (mounted) setState(() {});
+  }
+
   Future<void> _startLiveCheck() async {
     if (_isChecking) {
-      // إيقاف
       _timer?.cancel();
       setState(() => _isChecking = false);
       return;
     }
+
+    await _requestPermissions();
 
     setState(() {
       _isChecking = true;
@@ -70,17 +114,18 @@ class _HomePageState extends State<HomePage> {
       }
     });
 
-    // فحص أولي: نوع الاتصال + اسم الشبكة + المواقع
-    await _checkInitial();
+    // معلومات أساسية أولاً (سريعة)
+    await _loadBasicInfo();
+    // المواقع بالخلفية (بدون ما توقف الواجهة)
+    _checkSites();
 
-    // تحديث السرعة والـ ping كل ثانية
+    // التحديث كل ثانية
     _timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       await _updateSpeedAndPing();
     });
   }
 
-  Future<void> _checkInitial() async {
-    // 1. نوع الاتصال
+  Future<void> _loadBasicInfo() async {
     try {
       final connectivity = await Connectivity().checkConnectivity();
       if (connectivity.contains(ConnectivityResult.wifi)) {
@@ -96,7 +141,6 @@ class _HomePageState extends State<HomePage> {
       _connectionType = 'غير معروف';
     }
 
-    // 2. اسم شبكة WiFi
     try {
       final info = NetworkInfo();
       final wifiName = await info.getWifiName();
@@ -107,9 +151,25 @@ class _HomePageState extends State<HomePage> {
       _wifiName = 'غير متاح';
     }
 
-    if (mounted) setState(() {});
+    // IP + ISP (مرة واحدة)
+    try {
+      final res = await http
+          .get(Uri.parse('https://ipapi.co/json/'))
+          .timeout(const Duration(seconds: 8));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        _ipAddress = data['ip']?.toString() ?? '-';
+        _isp = data['org']?.toString() ?? '-';
+      }
+    } catch (_) {
+      _ipAddress = 'تعذر الجلب';
+      _isp = 'تعذر الجلب';
+    }
 
-    // 3. فحص المواقع
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _checkSites() async {
     final urls = {
       'Google': 'https://www.google.com',
       'YouTube': 'https://www.youtube.com',
@@ -148,7 +208,7 @@ class _HomePageState extends State<HomePage> {
       _ping = '-';
     }
 
-    // سرعة التنزيل (تنزيل 500KB كل ثانية)
+    // سرعة تنزيل
     try {
       final sw = Stopwatch()..start();
       final res = await http
@@ -159,13 +219,18 @@ class _HomePageState extends State<HomePage> {
       final seconds = sw.elapsedMilliseconds / 1000.0;
       if (seconds > 0) {
         final mbps = (bytes * 8) / (seconds * 1000000);
+        _downloadValue = mbps;
         _downloadSpeed = '${mbps.toStringAsFixed(2)} Mbps';
+        if (mbps > _maxDownload) _maxDownload = mbps;
+        _sumDownload += mbps;
+        _downloadHistory.add(mbps);
+        if (_downloadHistory.length > 30) _downloadHistory.removeAt(0);
       }
     } catch (_) {
       _downloadSpeed = 'فشل';
     }
 
-    // سرعة الرفع (رفع 300KB كل ثانية)
+    // سرعة رفع
     try {
       final data = List<int>.filled(300000, 65);
       final sw = Stopwatch()..start();
@@ -180,12 +245,18 @@ class _HomePageState extends State<HomePage> {
       final seconds = sw.elapsedMilliseconds / 1000.0;
       if (seconds > 0) {
         final mbps = (data.length * 8) / (seconds * 1000000);
+        _uploadValue = mbps;
         _uploadSpeed = '${mbps.toStringAsFixed(2)} Mbps';
+        if (mbps > _maxUpload) _maxUpload = mbps;
+        _sumUpload += mbps;
+        _uploadHistory.add(mbps);
+        if (_uploadHistory.length > 30) _uploadHistory.removeAt(0);
       }
     } catch (_) {
       _uploadSpeed = 'فشل';
     }
 
+    _samples++;
     if (mounted) setState(() {});
   }
 
@@ -193,7 +264,7 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('فحص الإنترنت الشامل'),
+        title: const Text('فحص الإنترنت الاحترافي'),
         centerTitle: true,
         backgroundColor: Colors.teal.shade800,
       ),
@@ -207,7 +278,7 @@ class _HomePageState extends State<HomePage> {
               onPressed: _startLiveCheck,
               icon: Icon(_isChecking ? Icons.stop : Icons.speed),
               label: Text(
-                _isChecking ? 'إيقاف الفحص' : 'ابدأ الفحص المستمر',
+                _isChecking ? 'إيقاف الفحص' : 'ابدأ الفحص المباشر',
                 style: const TextStyle(fontSize: 18),
               ),
               style: ElevatedButton.styleFrom(
@@ -219,7 +290,8 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
+
           _buildCard(
             icon: _connectionStatus == 'متصل بالإنترنت'
                 ? Icons.wifi
@@ -243,6 +315,18 @@ class _HomePageState extends State<HomePage> {
             value: _wifiName,
           ),
           _buildCard(
+            icon: Icons.language,
+            iconColor: Colors.purple,
+            title: 'عنوان IP العام',
+            value: _ipAddress,
+          ),
+          _buildCard(
+            icon: Icons.business,
+            iconColor: Colors.orange,
+            title: 'مزود الخدمة (ISP)',
+            value: _isp,
+          ),
+          _buildCard(
             icon: Icons.timer,
             iconColor: Colors.cyan,
             title: 'زمن الاستجابة (Ping)',
@@ -260,6 +344,27 @@ class _HomePageState extends State<HomePage> {
             title: 'سرعة الرفع (مباشر)',
             value: _uploadSpeed,
           ),
+
+          // رسم بياني حي
+          _buildLiveGraph(),
+
+          // إحصائيات الجلسة
+          _buildStatsCard(),
+
+          // معلومات الجهاز
+          _buildCard(
+            icon: Icons.smartphone,
+            iconColor: Colors.indigoAccent,
+            title: 'معلومات الجهاز',
+            value: _deviceInfo,
+          ),
+          _buildCard(
+            icon: Icons.battery_full,
+            iconColor: Colors.green,
+            title: 'البطارية',
+            value: _battery,
+          ),
+
           const SizedBox(height: 12),
           const Text(
             'فحص المواقع:',
@@ -290,11 +395,7 @@ class _HomePageState extends State<HomePage> {
                 ),
                 title: Text(e.key, style: const TextStyle(color: Colors.white)),
                 trailing: Text(
-                  ok == null
-                      ? '-'
-                      : ok
-                          ? 'يفتح'
-                          : 'محظور/فشل',
+                  ok == null ? '-' : ok ? 'يفتح' : 'محظور/فشل',
                   style: TextStyle(
                     color: ok == null
                         ? Colors.grey
@@ -310,6 +411,112 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(height: 20),
         ],
       ),
+    );
+  }
+
+  Widget _buildLiveGraph() {
+    return Card(
+      color: const Color(0xFF1E1E1E),
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'الرسم البياني الحي للسرعة',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 100,
+              child: CustomPaint(
+                size: const Size(double.infinity, 100),
+                painter: _SpeedGraphPainter(
+                  downloadData: _downloadHistory,
+                  uploadData: _uploadHistory,
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                _legend('تنزيل', Colors.greenAccent),
+                _legend('رفع', Colors.amberAccent),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _legend(String label, Color color) {
+    return Row(
+      children: [
+        Container(width: 12, height: 12, color: color),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+      ],
+    );
+  }
+
+  Widget _buildStatsCard() {
+    return Card(
+      color: const Color(0xFF1E1E1E),
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'إحصائيات الجلسة',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                _statColumn('أعلى تنزيل', '${_maxDownload.toStringAsFixed(1)} Mbps'),
+                _statColumn('أعلى رفع', '${_maxUpload.toStringAsFixed(1)} Mbps'),
+                _statColumn(
+                  'متوسط تنزيل',
+                  _samples > 0
+                      ? '${(_sumDownload / _samples).toStringAsFixed(1)} Mbps'
+                      : '-',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _statColumn(String label, String value) {
+    return Column(
+      children: [
+        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 12)),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: const TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.bold,
+            fontSize: 14,
+          ),
+        ),
+      ],
     );
   }
 
@@ -339,4 +546,52 @@ class _HomePageState extends State<HomePage> {
       ),
     );
   }
+}
+
+class _SpeedGraphPainter extends CustomPainter {
+  final List<double> downloadData;
+  final List<double> uploadData;
+
+  _SpeedGraphPainter({required this.downloadData, required this.uploadData});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final maxVal = [
+      ...downloadData,
+      ...uploadData,
+    ].fold<double>(1.0, (a, b) => a > b ? a : b);
+
+    final downloadPaint = Paint()
+      ..color = Colors.greenAccent
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+
+    final uploadPaint = Paint()
+      ..color = Colors.amberAccent
+      ..strokeWidth = 2
+      ..style = PaintingStyle.stroke;
+
+    _drawLine(canvas, size, downloadData, maxVal, downloadPaint);
+    _drawLine(canvas, size, uploadData, maxVal, uploadPaint);
+  }
+
+  void _drawLine(Canvas canvas, Size size, List<double> data, double maxVal,
+      Paint paint) {
+    if (data.isEmpty) return;
+    final path = Path();
+    final stepX = size.width / (data.length - 1 == 0 ? 1 : data.length - 1);
+    for (int i = 0; i < data.length; i++) {
+      final x = i * stepX;
+      final y = size.height - (data[i] / maxVal) * size.height;
+      if (i == 0) {
+        path.moveTo(x, y);
+      } else {
+        path.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
 }
