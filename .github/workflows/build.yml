@@ -28,7 +28,7 @@ jobs:
           cp temp_project/.gitignore . || true
           rm -rf temp_project
 
-      - name: Force Gradle 8.7 + Kotlin 2.0.10 + AGP 8.5.0
+      - name: Fix Gradle/Kotlin/AGP
         run: |
           sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-all.zip|' android/gradle/wrapper/gradle-wrapper.properties
 
@@ -73,7 +73,7 @@ jobs:
           '}' \
           'include ":app"' > android/settings.gradle
 
-      - name: Add permissions and app label
+      - name: Add permissions + label
         run: |
           MANIFEST=android/app/src/main/AndroidManifest.xml
           sed -i 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n    <uses-permission android:name="android.permission.BATTERY_STATS"/>|' $MANIFEST
