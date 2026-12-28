@@ -6,6 +6,8 @@ import 'package:http/http.dart' as http;
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:battery_plus/battery_plus.dart';
+import 'package:device_info_plus/device_info_plus.dart';
 
 void main() => runApp(const NetCheckerApp());
 
@@ -15,12 +17,20 @@ class NetCheckerApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'فحص الإنترنت الاحترافي',
+      title: 'محلل الإنترنت الاحترافي',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         primarySwatch: Colors.teal,
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF0E0E10),
+        scaffoldBackgroundColor: const Color(0xFF0B0B0D),
+        fontFamily: 'Cairo',
+        cardTheme: CardTheme(
+          color: const Color(0xFF1A1A1D),
+          elevation: 4,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+        ),
       ),
       home: const HomePage(),
     );
@@ -43,11 +53,17 @@ class _HomePageState extends State<HomePage> {
   String _wifiName = '-';
   String _ipAddress = '-';
   String _isp = '-';
+  String _country = '-';
+  String _city = '-';
   String _ping = '-';
+  String _jitter = '-';
   String _downloadSpeed = '-';
   String _uploadSpeed = '-';
   String _deviceInfo = '-';
   String _battery = '-';
+  String _batteryState = '-';
+  String _dnsStatus = '-';
+  String _ramInfo = '-';
 
   double _downloadValue = 0;
   double _uploadValue = 0;
@@ -57,6 +73,8 @@ class _HomePageState extends State<HomePage> {
   double _sumUpload = 0;
   int _samples = 0;
 
+  // قياس Jitter (تذبذب الـ Ping)
+  final List<int> _pingHistory = [];
   final List<double> _downloadHistory = [];
   final List<double> _uploadHistory = [];
 
@@ -81,19 +99,42 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _requestPermissions() async {
-    await [Permission.location, Permission.locationWhenInUse].request();
+    await [
+      Permission.location,
+      Permission.locationWhenInUse,
+    ].request();
   }
 
   Future<void> _loadDeviceInfo() async {
-    // بطارية (قراءة بسيطة من /sys)
+    // بطارية
     try {
-      final f = File('/sys/class/power_supply/battery/capacity');
-      final v = await f.readAsString();
-      _battery = '${v.trim()}%';
+      final battery = Battery();
+      final level = await battery.batteryLevel;
+      final state = await battery.batteryState;
+      _battery = '$level%';
+      _batteryState = state == BatteryState.charging
+          ? 'جاري الشحن ⚡'
+          : state == BatteryState.full
+              ? 'ممتلئة'
+              : state == BatteryState.discharging
+                  ? 'يتم التفريغ'
+                  : 'غير معروف';
     } catch (_) {
       _battery = 'غير متاح';
+      _batteryState = 'غير متاح';
     }
-    _deviceInfo = '${Platform.operatingSystem} ${Platform.operatingSystemVersion}';
+
+    // معلومات الجهاز
+    try {
+      final deviceInfo = DeviceInfoPlugin();
+      final androidInfo = await deviceInfo.androidInfo;
+      _deviceInfo = '${androidInfo.brand} ${androidInfo.model}\n'
+          'Android ${androidInfo.version.release} (SDK ${androidInfo.version.sdkInt})';
+      _ramInfo = '${androidInfo.isPhysicalDevice ? "حقيقي" : "محاكي"}';
+    } catch (_) {
+      _deviceInfo = '${Platform.operatingSystem}';
+    }
+
     if (mounted) setState(() {});
   }
 
@@ -114,18 +155,16 @@ class _HomePageState extends State<HomePage> {
       }
     });
 
-    // معلومات أساسية أولاً (سريعة)
     await _loadBasicInfo();
-    // المواقع بالخلفية (بدون ما توقف الواجهة)
     _checkSites();
 
-    // التحديث كل ثانية
     _timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       await _updateSpeedAndPing();
     });
   }
 
   Future<void> _loadBasicInfo() async {
+    // 1. نوع الاتصال
     try {
       final connectivity = await Connectivity().checkConnectivity();
       if (connectivity.contains(ConnectivityResult.wifi)) {
@@ -141,29 +180,69 @@ class _HomePageState extends State<HomePage> {
       _connectionType = 'غير معروف';
     }
 
+    // 2. اسم الشبكة
     try {
       final info = NetworkInfo();
       final wifiName = await info.getWifiName();
       _wifiName = (wifiName != null && wifiName.isNotEmpty && wifiName != 'null')
           ? wifiName.replaceAll('"', '')
-          : 'غير متاح';
+          : 'يتطلب صلاحية الموقع + GPS';
     } catch (_) {
-      _wifiName = 'غير متاح';
+      _wifiName = 'يتطلب صلاحية الموقع + GPS';
     }
 
-    // IP + ISP (مرة واحدة)
+    // 3. IP + ISP + الدولة (3 مصادر احتياطية)
+    bool gotIp = false;
+    final apis = [
+      'https://ipapi.co/json/',
+      'https://ipinfo.io/json',
+      'https://ifconfig.me/all.json',
+    ];
+
+    for (final url in apis) {
+      if (gotIp) break;
+      try {
+        final res = await http
+            .get(Uri.parse(url))
+            .timeout(const Duration(seconds: 8));
+        if (res.statusCode == 200) {
+          final data = jsonDecode(res.body);
+          if (url.contains('ipapi.co')) {
+            _ipAddress = data['ip']?.toString() ?? '-';
+            _isp = data['org']?.toString() ?? '-';
+            _country = data['country_name']?.toString() ?? '-';
+            _city = data['city']?.toString() ?? '-';
+          } else if (url.contains('ipinfo')) {
+            _ipAddress = data['ip']?.toString() ?? '-';
+            _isp = data['org']?.toString() ?? '-';
+            _country = data['country']?.toString() ?? '-';
+            _city = data['city']?.toString() ?? '-';
+          } else {
+            _ipAddress = data['ip_addr']?.toString() ?? '-';
+            _isp = data['user_agent']?.toString() ?? '-';
+          }
+          gotIp = true;
+        }
+      } catch (_) {}
+    }
+
+    if (!gotIp) {
+      _ipAddress = 'فشل الاتصال بمصادر IP';
+    }
+
+    // 4. فحص DNS
     try {
-      final res = await http
-          .get(Uri.parse('https://ipapi.co/json/'))
-          .timeout(const Duration(seconds: 8));
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body);
-        _ipAddress = data['ip']?.toString() ?? '-';
-        _isp = data['org']?.toString() ?? '-';
+      final sw = Stopwatch()..start();
+      final result = await InternetAddress.lookup('cloudflare.com')
+          .timeout(const Duration(seconds: 4));
+      sw.stop();
+      if (result.isNotEmpty) {
+        _dnsStatus = 'يعمل (${sw.elapsedMilliseconds} ms)';
+      } else {
+        _dnsStatus = 'فشل';
       }
     } catch (_) {
-      _ipAddress = 'تعذر الجلب';
-      _isp = 'تعذر الجلب';
+      _dnsStatus = 'فشل';
     }
 
     if (mounted) setState(() {});
@@ -198,7 +277,19 @@ class _HomePageState extends State<HomePage> {
       sw.stop();
       if (result.isNotEmpty) {
         _connectionStatus = 'متصل بالإنترنت';
-        _ping = '${sw.elapsedMilliseconds} ms';
+        final ms = sw.elapsedMilliseconds;
+        _ping = '$ms ms';
+        _pingHistory.add(ms);
+        if (_pingHistory.length > 10) _pingHistory.removeAt(0);
+
+        // Jitter = متوسط الفروقات بين قياسات البينغ
+        if (_pingHistory.length > 1) {
+          double sumDiff = 0;
+          for (int i = 1; i < _pingHistory.length; i++) {
+            sumDiff += (_pingHistory[i] - _pingHistory[i - 1]).abs();
+          }
+          _jitter = '${(sumDiff / (_pingHistory.length - 1)).toStringAsFixed(1)} ms';
+        }
       } else {
         _connectionStatus = 'غير متصل';
         _ping = '-';
@@ -264,159 +355,206 @@ class _HomePageState extends State<HomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('فحص الإنترنت الاحترافي'),
+        title: const Text('محلل الإنترنت الاحترافي', style: TextStyle(fontWeight: FontWeight.bold)),
         centerTitle: true,
-        backgroundColor: Colors.teal.shade800,
+        backgroundColor: Colors.teal.shade900,
+        elevation: 0,
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          SizedBox(
-            width: double.infinity,
-            height: 56,
-            child: ElevatedButton.icon(
-              onPressed: _startLiveCheck,
-              icon: Icon(_isChecking ? Icons.stop : Icons.speed),
-              label: Text(
-                _isChecking ? 'إيقاف الفحص' : 'ابدأ الفحص المباشر',
-                style: const TextStyle(fontSize: 18),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _isChecking ? Colors.red : Colors.teal,
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+      body: RefreshIndicator(
+        onRefresh: () async {
+          await _loadDeviceInfo();
+          await _loadBasicInfo();
+          if (mounted) setState(() {});
+        },
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            SizedBox(
+              width: double.infinity,
+              height: 60,
+              child: ElevatedButton.icon(
+                onPressed: _startLiveCheck,
+                icon: Icon(_isChecking ? Icons.stop : Icons.speed, size: 28),
+                label: Text(
+                  _isChecking ? 'إيقاف الفحص' : 'ابدأ الفحص المباشر',
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _isChecking ? Colors.red : Colors.teal,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 16),
+            const SizedBox(height: 16),
 
-          _buildCard(
-            icon: _connectionStatus == 'متصل بالإنترنت'
-                ? Icons.wifi
-                : Icons.wifi_off,
-            iconColor: _connectionStatus == 'متصل بالإنترنت'
-                ? Colors.green
-                : Colors.red,
-            title: 'حالة الاتصال',
-            value: _connectionStatus,
-          ),
-          _buildCard(
-            icon: Icons.network_check,
-            iconColor: Colors.blue,
-            title: 'نوع الاتصال',
-            value: _connectionType,
-          ),
-          _buildCard(
-            icon: Icons.wifi_tethering,
-            iconColor: Colors.lightGreen,
-            title: 'اسم الشبكة (WiFi)',
-            value: _wifiName,
-          ),
-          _buildCard(
-            icon: Icons.language,
-            iconColor: Colors.purple,
-            title: 'عنوان IP العام',
-            value: _ipAddress,
-          ),
-          _buildCard(
-            icon: Icons.business,
-            iconColor: Colors.orange,
-            title: 'مزود الخدمة (ISP)',
-            value: _isp,
-          ),
-          _buildCard(
-            icon: Icons.timer,
-            iconColor: Colors.cyan,
-            title: 'زمن الاستجابة (Ping)',
-            value: _ping,
-          ),
-          _buildCard(
-            icon: Icons.download,
-            iconColor: Colors.greenAccent,
-            title: 'سرعة التنزيل (مباشر)',
-            value: _downloadSpeed,
-          ),
-          _buildCard(
-            icon: Icons.upload,
-            iconColor: Colors.amberAccent,
-            title: 'سرعة الرفع (مباشر)',
-            value: _uploadSpeed,
-          ),
-
-          // رسم بياني حي
-          _buildLiveGraph(),
-
-          // إحصائيات الجلسة
-          _buildStatsCard(),
-
-          // معلومات الجهاز
-          _buildCard(
-            icon: Icons.smartphone,
-            iconColor: Colors.indigoAccent,
-            title: 'معلومات الجهاز',
-            value: _deviceInfo,
-          ),
-          _buildCard(
-            icon: Icons.battery_full,
-            iconColor: Colors.green,
-            title: 'البطارية',
-            value: _battery,
-          ),
-
-          const SizedBox(height: 12),
-          const Text(
-            'فحص المواقع:',
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.bold,
-              color: Colors.white,
+            // حالة الاتصال
+            _buildCard(
+              icon: _connectionStatus == 'متصل بالإنترنت'
+                  ? Icons.wifi
+                  : Icons.wifi_off,
+              iconColor: _connectionStatus == 'متصل بالإنترنت'
+                  ? Colors.green
+                  : Colors.red,
+              title: 'حالة الاتصال',
+              value: _connectionStatus,
             ),
-          ),
-          const SizedBox(height: 8),
-          ..._siteResults.entries.map((e) {
-            final ok = e.value;
-            return Card(
-              color: const Color(0xFF1E1E1E),
-              margin: const EdgeInsets.symmetric(vertical: 4),
-              child: ListTile(
-                leading: Icon(
-                  ok == null
-                      ? Icons.hourglass_empty
-                      : ok
-                          ? Icons.check_circle
-                          : Icons.cancel,
-                  color: ok == null
-                      ? Colors.grey
-                      : ok
-                          ? Colors.green
-                          : Colors.red,
-                ),
-                title: Text(e.key, style: const TextStyle(color: Colors.white)),
-                trailing: Text(
-                  ok == null ? '-' : ok ? 'يفتح' : 'محظور/فشل',
-                  style: TextStyle(
+
+            // نوع الاتصال
+            _buildCard(
+              icon: Icons.network_check,
+              iconColor: Colors.blue,
+              title: 'نوع الاتصال',
+              value: _connectionType,
+            ),
+
+            // اسم الشبكة
+            _buildCard(
+              icon: Icons.wifi_tethering,
+              iconColor: Colors.lightGreen,
+              title: 'اسم الشبكة (WiFi)',
+              value: _wifiName,
+            ),
+
+            // IP
+            _buildCard(
+              icon: Icons.language,
+              iconColor: Colors.purple,
+              title: 'عنوان IP العام',
+              value: _ipAddress,
+            ),
+
+            // ISP
+            _buildCard(
+              icon: Icons.business,
+              iconColor: Colors.orange,
+              title: 'مزود الخدمة (ISP)',
+              value: _isp,
+            ),
+
+            // الدولة + المدينة
+            _buildCard(
+              icon: Icons.location_on,
+              iconColor: Colors.redAccent,
+              title: 'الدولة / المدينة',
+              value: '$_country / $_city',
+            ),
+
+            // ping
+            _buildCard(
+              icon: Icons.timer,
+              iconColor: Colors.cyan,
+              title: 'زمن الاستجابة (Ping)',
+              value: _ping,
+            ),
+
+            // Jitter
+            _buildCard(
+              icon: Icons.timeline,
+              iconColor: Colors.tealAccent,
+              title: 'تذبذب الاتصال (Jitter)',
+              value: _jitter,
+            ),
+
+            // DNS
+            _buildCard(
+              icon: Icons.dns,
+              iconColor: Colors.blueAccent,
+              title: 'فحص DNS',
+              value: _dnsStatus,
+            ),
+
+            // سرعة التنزيل
+            _buildCard(
+              icon: Icons.download,
+              iconColor: Colors.greenAccent,
+              title: 'سرعة التنزيل (مباشر)',
+              value: _downloadSpeed,
+            ),
+
+            // سرعة الرفع
+            _buildCard(
+              icon: Icons.upload,
+              iconColor: Colors.amberAccent,
+              title: 'سرعة الرفع (مباشر)',
+              value: _uploadSpeed,
+            ),
+
+            // رسم بياني
+            _buildLiveGraph(),
+
+            // إحصائيات
+            _buildStatsCard(),
+
+            // معلومات الجهاز
+            _buildCard(
+              icon: Icons.smartphone,
+              iconColor: Colors.indigoAccent,
+              title: 'معلومات الجهاز',
+              value: _deviceInfo,
+            ),
+
+            // البطارية
+            _buildCard(
+              icon: Icons.battery_full,
+              iconColor: Colors.green,
+              title: 'البطارية',
+              value: '$_battery ($_batteryState)',
+            ),
+
+            const SizedBox(height: 12),
+            const Text(
+              'فحص المواقع:',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Colors.white,
+              ),
+            ),
+            const SizedBox(height: 8),
+            ..._siteResults.entries.map((e) {
+              final ok = e.value;
+              return Card(
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                child: ListTile(
+                  leading: Icon(
+                    ok == null
+                        ? Icons.hourglass_empty
+                        : ok
+                            ? Icons.check_circle
+                            : Icons.cancel,
                     color: ok == null
                         ? Colors.grey
                         : ok
                             ? Colors.green
                             : Colors.red,
-                    fontWeight: FontWeight.bold,
+                  ),
+                  title: Text(e.key, style: const TextStyle(color: Colors.white)),
+                  trailing: Text(
+                    ok == null ? '-' : ok ? 'يفتح' : 'محظور/فشل',
+                    style: TextStyle(
+                      color: ok == null
+                          ? Colors.grey
+                          : ok
+                              ? Colors.green
+                              : Colors.red,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
-              ),
-            );
-          }),
-          const SizedBox(height: 20),
-        ],
+              );
+            }),
+            const SizedBox(height: 20),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildLiveGraph() {
     return Card(
-      color: const Color(0xFF1E1E1E),
       margin: const EdgeInsets.symmetric(vertical: 8),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -424,7 +562,7 @@ class _HomePageState extends State<HomePage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'الرسم البياني الحي للسرعة',
+              '📈 الرسم البياني الحي للسرعة',
               style: TextStyle(
                 color: Colors.white,
                 fontSize: 16,
@@ -433,9 +571,9 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 12),
             SizedBox(
-              height: 100,
+              height: 120,
               child: CustomPaint(
-                size: const Size(double.infinity, 100),
+                size: const Size(double.infinity, 120),
                 painter: _SpeedGraphPainter(
                   downloadData: _downloadHistory,
                   uploadData: _uploadHistory,
@@ -468,7 +606,6 @@ class _HomePageState extends State<HomePage> {
 
   Widget _buildStatsCard() {
     return Card(
-      color: const Color(0xFF1E1E1E),
       margin: const EdgeInsets.symmetric(vertical: 8),
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -476,7 +613,7 @@ class _HomePageState extends State<HomePage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'إحصائيات الجلسة',
+              '📊 إحصائيات الجلسة',
               style: TextStyle(
                 color: Colors.white,
                 fontSize: 16,
@@ -527,7 +664,6 @@ class _HomePageState extends State<HomePage> {
     required String value,
   }) {
     return Card(
-      color: const Color(0xFF1E1E1E),
       margin: const EdgeInsets.symmetric(vertical: 6),
       child: ListTile(
         leading: Icon(icon, color: iconColor, size: 30),
@@ -563,12 +699,12 @@ class _SpeedGraphPainter extends CustomPainter {
 
     final downloadPaint = Paint()
       ..color = Colors.greenAccent
-      ..strokeWidth = 2
+      ..strokeWidth = 2.5
       ..style = PaintingStyle.stroke;
 
     final uploadPaint = Paint()
       ..color = Colors.amberAccent
-      ..strokeWidth = 2
+      ..strokeWidth = 2.5
       ..style = PaintingStyle.stroke;
 
     _drawLine(canvas, size, downloadData, maxVal, downloadPaint);
