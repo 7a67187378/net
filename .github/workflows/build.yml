@@ -28,6 +28,17 @@ jobs:
           cp temp_project/.gitignore . || true
           rm -rf temp_project
 
+      - name: Upgrade Gradle & Kotlin versions
+        run: |
+          # تحديث Gradle wrapper إلى 8.7
+          sed -i 's|distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-all.zip|' android/gradle/wrapper/gradle-wrapper.properties
+
+          # تحديث Kotlin version في build.gradle
+          sed -i "s|ext.kotlin_version = .*|ext.kotlin_version = '1.9.20'|" android/build.gradle
+
+          # تحديث AGP version
+          sed -i "s|com.android.tools.build:gradle:.*|com.android.tools.build:gradle:8.3.2|" android/build.gradle
+
       - name: Add permissions
         run: |
           MANIFEST=android/app/src/main/AndroidManifest.xml
